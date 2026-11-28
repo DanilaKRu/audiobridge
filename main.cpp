@@ -224,108 +224,79 @@ void logMixFormatDetails(const WAVEFORMATEX* pwfx) {
 // WASAPI Capture Thread (Supports both eCapture direct and eRender loopback)
 // ============================================================================
 void wasapiCaptureThreadFunc(AudioRingBuffer* ringBuffer, const std::string& captureDevicePattern) {
-    HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    if (FAILED(hr)) {
-        if (!g_headless) std::cerr << "[WASAPI Error] CoInitializeEx failed: hr=0x" << std::hex << hr << "\n";
-        return;
-    }
-
-    DWORD taskIndex = 0;
-    HANDLE hAvrt = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIndex);
-    if (!hAvrt) {
-        AvSetMmThreadCharacteristicsW(L"Audio", &taskIndex);
-    }
-
-    IMMDeviceEnumerator* pEnumerator = nullptr;
-    IMMDevice* pDevice = nullptr;
-    IAudioClient* pAudioClient = nullptr;
-    IAudioCaptureClient* pCaptureClient = nullptr;
-    IAudioEndpointVolume* pEndpointVolume = nullptr;
-    EndpointVolumeCallback* pVolCallback = nullptr;
-    HANDLE hCaptureEvent = nullptr;
-
-    auto cleanup = [&]() {
-        if (pAudioClient) {
-            pAudioClient->Stop();
-        }
-        if (pEndpointVolume && pVolCallback) {
-            pEndpointVolume->UnregisterControlChangeNotify(pVolCallback);
-            pVolCallback->Release();
-            pVolCallback = nullptr;
-        }
-        if (pEndpointVolume) { pEndpointVolume->Release(); pEndpointVolume = nullptr; }
-        if (pCaptureClient) { pCaptureClient->Release(); pCaptureClient = nullptr; }
-        if (pAudioClient) { pAudioClient->Release(); pAudioClient = nullptr; }
-        if (pDevice) { pDevice->Release(); pDevice = nullptr; }
-        if (pEnumerator) { pEnumerator->Release(); pEnumerator = nullptr; }
-        if (hCaptureEvent) { CloseHandle(hCaptureEvent); hCaptureEvent = nullptr; }
-        if (hAvrt) { AvRevertMmThreadCharacteristics(hAvrt); hAvrt = nullptr; }
-        CoUninitialize();
-    };
-
-    hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                          __uuidof(IMMDeviceEnumerator), (void**)&pEnumerator);
-    if (FAILED(hr) || !pEnumerator) {
-        if (!g_headless) std::cerr << "[WASAPI Error] Failed to create MMDeviceEnumerator: hr=0x" << std::hex << hr << "\n";
-        cleanup();
-        return;
-    }
-
-    bool isCaptureEndpoint = false;
-
-    // 1. Resolve target endpoint
-    if (captureDevicePattern.empty()) {
-        hr = pEnumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &pDevice);
-        isCaptureEndpoint = false;
+    while (g_running.load(std::memory_order_relaxed)) {
+        HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         if (FAILED(hr)) {
-            if (!g_headless) std::cerr << "[WASAPI Error] Failed to get default render endpoint: hr=0x" << std::hex << hr << "\n";
-            cleanup();
-            return;
-        }
-    } else {
-        // First check in eCapture (Recording devices, e.g. "CABLE Output")
-        IMMDeviceCollection* pCapCol = nullptr;
-        if (SUCCEEDED(pEnumerator->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE, &pCapCol)) && pCapCol) {
-            UINT count = 0;
-            pCapCol->GetCount(&count);
-            for (UINT i = 0; i < count; ++i) {
-                IMMDevice* pItem = nullptr;
-                if (SUCCEEDED(pCapCol->Item(i, &pItem)) && pItem) {
-                    IPropertyStore* pProps = nullptr;
-                    if (SUCCEEDED(pItem->OpenPropertyStore(STGM_READ, &pProps))) {
-                        PROPVARIANT varName;
-                        PropVariantInit(&varName);
-                        if (SUCCEEDED(pProps->GetValue(PKEY_Device_FriendlyName, &varName)) && varName.pwszVal) {
-                            char utf8Name[256] = {};
-                            WideCharToMultiByte(CP_UTF8, 0, varName.pwszVal, -1, utf8Name, sizeof(utf8Name), nullptr, nullptr);
-                            if (containsIgnoreCase(utf8Name, captureDevicePattern)) {
-                                pDevice = pItem;
-                                pDevice->AddRef();
-                                isCaptureEndpoint = true;
-                                PropVariantClear(&varName);
-                                pProps->Release();
-                                pItem->Release();
-                                break;
-                            }
-                            PropVariantClear(&varName);
-                        }
-                        pProps->Release();
-                    }
-                    pItem->Release();
-                }
-            }
-            pCapCol->Release();
+            if (!g_headless) std::cerr << "[WASAPI Error] CoInitializeEx failed: hr=0x" << std::hex << hr << "\n";
+            std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+            continue;
         }
 
-        // If not found in eCapture, check in eRender (Playback devices)
-        if (!pDevice) {
-            IMMDeviceCollection* pRenderCol = nullptr;
-            if (SUCCEEDED(pEnumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &pRenderCol)) && pRenderCol) {
+        DWORD taskIndex = 0;
+        HANDLE hAvrt = AvSetMmThreadCharacteristicsW(L"Pro Audio", &taskIndex);
+        if (!hAvrt) {
+            hAvrt = AvSetMmThreadCharacteristicsW(L"Audio", &taskIndex);
+        }
+
+        IMMDeviceEnumerator* pEnumerator = nullptr;
+        IMMDevice* pDevice = nullptr;
+        IAudioClient* pAudioClient = nullptr;
+        IAudioCaptureClient* pCaptureClient = nullptr;
+        IAudioEndpointVolume* pEndpointVolume = nullptr;
+        EndpointVolumeCallback* pVolCallback = nullptr;
+        HANDLE hCaptureEvent = nullptr;
+        WAVEFORMATEX* pwfx = nullptr;
+
+        auto cleanup = [&]() {
+            if (pAudioClient) {
+                pAudioClient->Stop();
+            }
+            if (pEndpointVolume && pVolCallback) {
+                pEndpointVolume->UnregisterControlChangeNotify(pVolCallback);
+                pVolCallback->Release();
+                pVolCallback = nullptr;
+            }
+            if (pEndpointVolume) { pEndpointVolume->Release(); pEndpointVolume = nullptr; }
+            if (pCaptureClient) { pCaptureClient->Release(); pCaptureClient = nullptr; }
+            if (pAudioClient) { pAudioClient->Release(); pAudioClient = nullptr; }
+            if (pwfx) { CoTaskMemFree(pwfx); pwfx = nullptr; }
+            if (pDevice) { pDevice->Release(); pDevice = nullptr; }
+            if (pEnumerator) { pEnumerator->Release(); pEnumerator = nullptr; }
+            if (hCaptureEvent) { CloseHandle(hCaptureEvent); hCaptureEvent = nullptr; }
+            if (hAvrt) { AvRevertMmThreadCharacteristics(hAvrt); hAvrt = nullptr; }
+            CoUninitialize();
+        };
+
+        hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                              __uuidof(IMMDeviceEnumerator), (void**)&pEnumerator);
+        if (FAILED(hr) || !pEnumerator) {
+            if (!g_headless) std::cerr << "[WASAPI Error] Failed to create MMDeviceEnumerator: hr=0x" << std::hex << hr << "\n";
+            cleanup();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+            continue;
+        }
+
+        bool isCaptureEndpoint = false;
+
+        // 1. Resolve target endpoint
+        if (captureDevicePattern.empty()) {
+            hr = pEnumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &pDevice);
+            isCaptureEndpoint = false;
+            if (FAILED(hr)) {
+                if (!g_headless) std::cerr << "[WASAPI Error] Failed to get default render endpoint: hr=0x" << std::hex << hr << "\n";
+                cleanup();
+                std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+                continue;
+            }
+        } else {
+            // First check in eCapture (Recording devices, e.g. "CABLE Output")
+            IMMDeviceCollection* pCapCol = nullptr;
+            if (SUCCEEDED(pEnumerator->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE, &pCapCol)) && pCapCol) {
                 UINT count = 0;
-                pRenderCol->GetCount(&count);
+                pCapCol->GetCount(&count);
                 for (UINT i = 0; i < count; ++i) {
                     IMMDevice* pItem = nullptr;
-                    if (SUCCEEDED(pRenderCol->Item(i, &pItem)) && pItem) {
+                    if (SUCCEEDED(pCapCol->Item(i, &pItem)) && pItem) {
                         IPropertyStore* pProps = nullptr;
                         if (SUCCEEDED(pItem->OpenPropertyStore(STGM_READ, &pProps))) {
                             PROPVARIANT varName;
@@ -336,7 +307,7 @@ void wasapiCaptureThreadFunc(AudioRingBuffer* ringBuffer, const std::string& cap
                                 if (containsIgnoreCase(utf8Name, captureDevicePattern)) {
                                     pDevice = pItem;
                                     pDevice->AddRef();
-                                    isCaptureEndpoint = false;
+                                    isCaptureEndpoint = true;
                                     PropVariantClear(&varName);
                                     pProps->Release();
                                     pItem->Release();
@@ -349,269 +320,338 @@ void wasapiCaptureThreadFunc(AudioRingBuffer* ringBuffer, const std::string& cap
                         pItem->Release();
                     }
                 }
-                pRenderCol->Release();
+                pCapCol->Release();
+            }
+
+            // If not found in eCapture, check in eRender (Playback devices)
+            if (!pDevice) {
+                IMMDeviceCollection* pRenderCol = nullptr;
+                if (SUCCEEDED(pEnumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &pRenderCol)) && pRenderCol) {
+                    UINT count = 0;
+                    pRenderCol->GetCount(&count);
+                    for (UINT i = 0; i < count; ++i) {
+                        IMMDevice* pItem = nullptr;
+                        if (SUCCEEDED(pRenderCol->Item(i, &pItem)) && pItem) {
+                            IPropertyStore* pProps = nullptr;
+                            if (SUCCEEDED(pItem->OpenPropertyStore(STGM_READ, &pProps))) {
+                                PROPVARIANT varName;
+                                PropVariantInit(&varName);
+                                if (SUCCEEDED(pProps->GetValue(PKEY_Device_FriendlyName, &varName)) && varName.pwszVal) {
+                                    char utf8Name[256] = {};
+                                    WideCharToMultiByte(CP_UTF8, 0, varName.pwszVal, -1, utf8Name, sizeof(utf8Name), nullptr, nullptr);
+                                    if (containsIgnoreCase(utf8Name, captureDevicePattern)) {
+                                        pDevice = pItem;
+                                        pDevice->AddRef();
+                                        isCaptureEndpoint = false;
+                                        PropVariantClear(&varName);
+                                        pProps->Release();
+                                        pItem->Release();
+                                        break;
+                                    }
+                                    PropVariantClear(&varName);
+                                }
+                                pProps->Release();
+                            }
+                            pItem->Release();
+                        }
+                    }
+                    pRenderCol->Release();
+                }
+            }
+
+            if (!pDevice) {
+                LOG_INFO << "[WASAPI Warning] Device matching '" << captureDevicePattern
+                         << "' not found in Recording or Playback devices. Falling back to default output device.\n";
+                pEnumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &pDevice);
+                isCaptureEndpoint = false;
             }
         }
 
         if (!pDevice) {
-            LOG_INFO << "[WASAPI Warning] Device matching '" << captureDevicePattern
-                     << "' not found in Recording or Playback devices. Falling back to default output device.\n";
-            pEnumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &pDevice);
-            isCaptureEndpoint = false;
+            if (!g_headless) std::cerr << "[WASAPI Error] No valid audio endpoint available.\n";
+            cleanup();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+            continue;
         }
-    }
 
-    if (!pDevice) {
-        if (!g_headless) std::cerr << "[WASAPI Error] No valid audio endpoint available.\n";
-        cleanup();
-        return;
-    }
-
-    // Print friendly name & category
-    IPropertyStore* pProps = nullptr;
-    if (SUCCEEDED(pDevice->OpenPropertyStore(STGM_READ, &pProps))) {
-        PROPVARIANT varName;
-        PropVariantInit(&varName);
-        if (SUCCEEDED(pProps->GetValue(PKEY_Device_FriendlyName, &varName)) && varName.pwszVal) {
-            char utf8Name[256] = {};
-            WideCharToMultiByte(CP_UTF8, 0, varName.pwszVal, -1, utf8Name, sizeof(utf8Name), nullptr, nullptr);
-            LOG_INFO << "[WASAPI Source] Capturing from "
-                     << (isCaptureEndpoint ? "[Recording Device (eCapture)]" : "[Playback Device (eRender Loopback)]")
-                     << ": \"" << utf8Name << "\"\n";
-            PropVariantClear(&varName);
+        // Print friendly name & category
+        IPropertyStore* pProps = nullptr;
+        if (SUCCEEDED(pDevice->OpenPropertyStore(STGM_READ, &pProps))) {
+            PROPVARIANT varName;
+            PropVariantInit(&varName);
+            if (SUCCEEDED(pProps->GetValue(PKEY_Device_FriendlyName, &varName)) && varName.pwszVal) {
+                char utf8Name[256] = {};
+                WideCharToMultiByte(CP_UTF8, 0, varName.pwszVal, -1, utf8Name, sizeof(utf8Name), nullptr, nullptr);
+                LOG_INFO << "[WASAPI Source] Capturing from "
+                         << (isCaptureEndpoint ? "[Recording Device (eCapture)]" : "[Playback Device (eRender Loopback)]")
+                         << ": \"" << utf8Name << "\"\n";
+                PropVariantClear(&varName);
+            }
+            pProps->Release();
         }
-        pProps->Release();
-    }
 
-    // Setup volume sync
-    IMMDevice* pVolDevice = nullptr;
-    if (isCaptureEndpoint) {
-        pEnumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &pVolDevice);
-    } else {
-        pVolDevice = pDevice;
-        pVolDevice->AddRef();
-    }
-
-    if (pVolDevice) {
-        hr = pVolDevice->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, (void**)&pEndpointVolume);
-        if (SUCCEEDED(hr)) {
-            float currentVol = 1.0f;
-            BOOL isMuted = FALSE;
-            pEndpointVolume->GetMasterVolumeLevelScalar(&currentVol);
-            pEndpointVolume->GetMute(&isMuted);
-            g_systemVolumeScalar.store(currentVol, std::memory_order_relaxed);
-            g_systemMuted.store(isMuted != FALSE, std::memory_order_relaxed);
-
-            pVolCallback = new EndpointVolumeCallback();
-            pEndpointVolume->RegisterControlChangeNotify(pVolCallback);
-            LOG_INFO << "[WASAPI Volume] System master volume sync active: " << std::fixed << std::setprecision(0)
-                     << (currentVol * 100.0f) << "%" << (isMuted ? " [MUTED]" : "") << "\n";
+        // Setup volume sync
+        IMMDevice* pVolDevice = nullptr;
+        if (isCaptureEndpoint) {
+            pEnumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &pVolDevice);
+        } else {
+            pVolDevice = pDevice;
+            pVolDevice->AddRef();
         }
-        pVolDevice->Release();
-    }
 
-    hr = pDevice->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void**)&pAudioClient);
-    if (FAILED(hr)) {
-        if (!g_headless) std::cerr << "[WASAPI Error] Failed to activate IAudioClient: hr=0x" << std::hex << hr << "\n";
-        cleanup();
-        return;
-    }
+        if (pVolDevice) {
+            hr = pVolDevice->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, (void**)&pEndpointVolume);
+            if (SUCCEEDED(hr)) {
+                float currentVol = 1.0f;
+                BOOL isMuted = FALSE;
+                pEndpointVolume->GetMasterVolumeLevelScalar(&currentVol);
+                pEndpointVolume->GetMute(&isMuted);
+                g_systemVolumeScalar.store(currentVol, std::memory_order_relaxed);
+                g_systemMuted.store(isMuted != FALSE, std::memory_order_relaxed);
 
-    WAVEFORMATEX* pwfx = nullptr;
-    hr = pAudioClient->GetMixFormat(&pwfx);
-    if (FAILED(hr) || !pwfx) {
-        if (!g_headless) std::cerr << "[WASAPI Error] Failed to get MixFormat: hr=0x" << std::hex << hr << "\n";
-        cleanup();
-        return;
-    }
+                pVolCallback = new EndpointVolumeCallback();
+                pEndpointVolume->RegisterControlChangeNotify(pVolCallback);
+                LOG_INFO << "[WASAPI Volume] System master volume sync active: " << std::fixed << std::setprecision(0)
+                         << (currentVol * 100.0f) << "%" << (isMuted ? " [MUTED]" : "") << "\n";
+            }
+            pVolDevice->Release();
+        }
 
-    logMixFormatDetails(pwfx);
+        hr = pDevice->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void**)&pAudioClient);
+        if (FAILED(hr)) {
+            if (!g_headless) std::cerr << "[WASAPI Error] Failed to activate IAudioClient: hr=0x" << std::hex << hr << "\n";
+            cleanup();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+            continue;
+        }
 
-    const unsigned int channels = pwfx->nChannels;
-    const unsigned int sampleRate = pwfx->nSamplesPerSec;
-    const unsigned int bitsPerSample = pwfx->wBitsPerSample;
+        hr = pAudioClient->GetMixFormat(&pwfx);
+        if (FAILED(hr) || !pwfx) {
+            if (!g_headless) std::cerr << "[WASAPI Error] Failed to get MixFormat: hr=0x" << std::hex << hr << "\n";
+            cleanup();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+            continue;
+        }
 
-    bool isFloatFormat = false;
-    if (pwfx->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) {
-        isFloatFormat = true;
-    } else if (pwfx->wFormatTag == WAVE_FORMAT_EXTENSIBLE) {
-        auto* pExt = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(pwfx);
-        if (IsEqualGUID(pExt->SubFormat, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT)) {
+        logMixFormatDetails(pwfx);
+
+        const unsigned int channels = pwfx->nChannels;
+        const unsigned int sampleRate = pwfx->nSamplesPerSec;
+        const unsigned int bitsPerSample = pwfx->wBitsPerSample;
+
+        bool isFloatFormat = false;
+        if (pwfx->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) {
             isFloatFormat = true;
+        } else if (pwfx->wFormatTag == WAVE_FORMAT_EXTENSIBLE) {
+            auto* pExt = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(pwfx);
+            if (IsEqualGUID(pExt->SubFormat, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT)) {
+                isFloatFormat = true;
+            }
         }
-    }
 
-    const DWORD baseFlags = isCaptureEndpoint ? 0 : AUDCLNT_STREAMFLAGS_LOOPBACK;
-    const REFERENCE_TIME bufferDuration = 200000; // 20ms
+        const DWORD baseFlags = isCaptureEndpoint ? 0 : AUDCLNT_STREAMFLAGS_LOOPBACK;
+        const REFERENCE_TIME bufferDuration = 200000; // 20ms
 
-    bool useEventCallback = true;
-    hr = pAudioClient->Initialize(
-        AUDCLNT_SHAREMODE_SHARED,
-        baseFlags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-        bufferDuration,
-        0,
-        pwfx,
-        nullptr
-    );
-
-    if (FAILED(hr)) {
-        LOG_INFO << "[WASAPI Capture] Event callback mode not supported (hr=0x" << std::hex << hr
-                 << "), falling back to timer-driven capture.\n";
+        bool useEventCallback = true;
         hr = pAudioClient->Initialize(
             AUDCLNT_SHAREMODE_SHARED,
-            baseFlags,
+            baseFlags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
             bufferDuration,
             0,
             pwfx,
             nullptr
         );
-        useEventCallback = false;
-    }
 
-    if (FAILED(hr)) {
-        if (!g_headless) std::cerr << "[WASAPI Error] Failed to initialize AudioClient: hr=0x" << std::hex << hr << "\n";
-        CoTaskMemFree(pwfx);
-        cleanup();
-        return;
-    }
-
-    if (useEventCallback) {
-        hCaptureEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
-        hr = pAudioClient->SetEventHandle(hCaptureEvent);
         if (FAILED(hr)) {
-            if (!g_headless) std::cerr << "[WASAPI Error] Failed to set event handle: hr=0x" << std::hex << hr << "\n";
-            CoTaskMemFree(pwfx);
+            LOG_INFO << "[WASAPI Capture] Event callback mode not supported (hr=0x" << std::hex << hr
+                     << "), falling back to timer-driven capture.\n";
+            hr = pAudioClient->Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                baseFlags,
+                bufferDuration,
+                0,
+                pwfx,
+                nullptr
+            );
+            useEventCallback = false;
+        }
+
+        if (FAILED(hr)) {
+            if (!g_headless) std::cerr << "[WASAPI Error] Failed to initialize AudioClient: hr=0x" << std::hex << hr << "\n";
             cleanup();
-            return;
-        }
-    }
-
-    hr = pAudioClient->GetService(__uuidof(IAudioCaptureClient), (void**)&pCaptureClient);
-    if (FAILED(hr)) {
-        if (!g_headless) std::cerr << "[WASAPI Error] Failed to get IAudioCaptureClient: hr=0x" << std::hex << hr << "\n";
-        CoTaskMemFree(pwfx);
-        cleanup();
-        return;
-    }
-
-    hr = pAudioClient->Start();
-    if (FAILED(hr)) {
-        if (!g_headless) std::cerr << "[WASAPI Error] Failed to start capture client: hr=0x" << std::hex << hr << "\n";
-        CoTaskMemFree(pwfx);
-        cleanup();
-        return;
-    }
-
-    LOG_INFO << "[WASAPI Source] "
-             << (isCaptureEndpoint ? "Direct capture active (continuous input)." : "Loopback capture active.")
-             << "\n";
-
-    std::vector<float> stereoBuffer;
-    stereoBuffer.reserve(4096);
-    std::vector<float> resampled48k;
-    resampled48k.reserve(4096);
-
-    const bool needsResampling = (sampleRate != 48000);
-    const double resampleStep = static_cast<double>(sampleRate) / 48000.0;
-    double resamplePos = 0.0;
-
-    if (needsResampling) {
-        LOG_INFO << "[WASAPI Resampler] Real-time resampling enabled: " << sampleRate
-                 << " Hz -> 48000 Hz\n";
-    }
-
-    // Realtime capture loop: ZERO std::cout inside here!
-    while (g_running.load(std::memory_order_relaxed)) {
-        if (useEventCallback && hCaptureEvent) {
-            WaitForSingleObject(hCaptureEvent, 20);
-        } else {
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+            continue;
         }
 
-        UINT32 packetLength = 0;
-        while (SUCCEEDED(pCaptureClient->GetNextPacketSize(&packetLength)) && packetLength > 0) {
-            BYTE* pData = nullptr;
-            UINT32 numFramesRead = 0;
-            DWORD flags = 0;
-
-            hr = pCaptureClient->GetBuffer(&pData, &numFramesRead, &flags, nullptr, nullptr);
+        if (useEventCallback) {
+            hCaptureEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+            hr = pAudioClient->SetEventHandle(hCaptureEvent);
             if (FAILED(hr)) {
+                if (!g_headless) std::cerr << "[WASAPI Error] Failed to set event handle: hr=0x" << std::hex << hr << "\n";
+                cleanup();
+                std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+                continue;
+            }
+        }
+
+        hr = pAudioClient->GetService(__uuidof(IAudioCaptureClient), (void**)&pCaptureClient);
+        if (FAILED(hr)) {
+            if (!g_headless) std::cerr << "[WASAPI Error] Failed to get IAudioCaptureClient: hr=0x" << std::hex << hr << "\n";
+            cleanup();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+            continue;
+        }
+
+        hr = pAudioClient->Start();
+        if (FAILED(hr)) {
+            if (!g_headless) std::cerr << "[WASAPI Error] Failed to start capture client: hr=0x" << std::hex << hr << "\n";
+            cleanup();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+            continue;
+        }
+
+        LOG_INFO << "[WASAPI Source] "
+                 << (isCaptureEndpoint ? "Direct capture active (continuous input)." : "Loopback capture active.")
+                 << "\n";
+
+        std::vector<float> stereoBuffer;
+        stereoBuffer.reserve(4096);
+        std::vector<float> resampled48k;
+        resampled48k.reserve(4096);
+
+        const bool needsResampling = (sampleRate != 48000);
+        const double resampleStep = static_cast<double>(sampleRate) / 48000.0;
+        double resamplePos = 0.0;
+
+        if (needsResampling) {
+            LOG_INFO << "[WASAPI Resampler] Real-time resampling enabled: " << sampleRate
+                     << " Hz -> 48000 Hz\n";
+        }
+
+        bool sessionFailed = false;
+
+        // Realtime capture loop: ZERO std::cout inside here!
+        while (g_running.load(std::memory_order_relaxed)) {
+            if (useEventCallback && hCaptureEvent) {
+                DWORD waitRes = WaitForSingleObject(hCaptureEvent, 20);
+                if (waitRes == WAIT_FAILED) {
+                    sessionFailed = true;
+                    break;
+                }
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+
+            UINT32 packetLength = 0;
+            HRESULT hrPacket = S_OK;
+            while (g_running.load(std::memory_order_relaxed) &&
+                   SUCCEEDED(hrPacket = pCaptureClient->GetNextPacketSize(&packetLength)) &&
+                   packetLength > 0) {
+                BYTE* pData = nullptr;
+                UINT32 numFramesRead = 0;
+                DWORD flags = 0;
+
+                hr = pCaptureClient->GetBuffer(&pData, &numFramesRead, &flags, nullptr, nullptr);
+                if (FAILED(hr)) {
+                    if (hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_RESOURCES_INVALIDATED || hr == AUDCLNT_E_SERVICE_NOT_RUNNING) {
+                        LOG_INFO << "\n[WASAPI Watchdog] Audio endpoint invalidated (hr=0x" << std::hex << hr << "). Re-initializing...\n";
+                        sessionFailed = true;
+                    }
+                    break;
+                }
+
+                g_capturedPacketCount.fetch_add(1, std::memory_order_relaxed);
+
+                stereoBuffer.resize(numFramesRead * 2);
+
+                if (flags & AUDCLNT_BUFFERFLAGS_SILENT) {
+                    g_silentPacketCount.fetch_add(1, std::memory_order_relaxed);
+                    std::fill(stereoBuffer.begin(), stereoBuffer.end(), 0.0f);
+                } else if (pData) {
+                    if (isFloatFormat) {
+                        const float* floatIn = reinterpret_cast<const float*>(pData);
+                        for (UINT32 f = 0; f < numFramesRead; ++f) {
+                            float left = floatIn[f * channels + 0];
+                            float right = (channels > 1) ? floatIn[f * channels + 1] : left;
+                            stereoBuffer[f * 2 + 0] = left;
+                            stereoBuffer[f * 2 + 1] = right;
+                        }
+                    } else if (bitsPerSample == 16) {
+                        const int16_t* intIn = reinterpret_cast<const int16_t*>(pData);
+                        constexpr float scale16 = 1.0f / 32768.0f;
+                        for (UINT32 f = 0; f < numFramesRead; ++f) {
+                            float left = intIn[f * channels + 0] * scale16;
+                            float right = (channels > 1) ? (intIn[f * channels + 1] * scale16) : left;
+                            stereoBuffer[f * 2 + 0] = left;
+                            stereoBuffer[f * 2 + 1] = right;
+                        }
+                    } else if (bitsPerSample == 24 || bitsPerSample == 32) {
+                        const int32_t* intIn = reinterpret_cast<const int32_t*>(pData);
+                        constexpr float scale32 = 1.0f / 2147483648.0f;
+                        for (UINT32 f = 0; f < numFramesRead; ++f) {
+                            float left = intIn[f * channels + 0] * scale32;
+                            float right = (channels > 1) ? (intIn[f * channels + 1] * scale32) : left;
+                            stereoBuffer[f * 2 + 0] = left;
+                            stereoBuffer[f * 2 + 1] = right;
+                        }
+                    }
+                }
+
+                // Track input peak for live monitoring
+                float maxIn = 0.0f;
+                for (float s : stereoBuffer) {
+                    float absVal = std::abs(s);
+                    if (absVal > maxIn) maxIn = absVal;
+                }
+                if (maxIn > 0.0001f) {
+                    g_activeAudioPacketCount.fetch_add(1, std::memory_order_relaxed);
+                }
+                g_currentInPeak.store(maxIn, std::memory_order_relaxed);
+
+                if (!needsResampling) {
+                    ringBuffer->write(stereoBuffer.data(), stereoBuffer.size());
+                } else {
+                    resampled48k.clear();
+                    while (resamplePos < static_cast<double>(numFramesRead)) {
+                        const size_t idx = static_cast<size_t>(resamplePos);
+                        const float frac = static_cast<float>(resamplePos - idx);
+                        const float l0 = stereoBuffer[idx * 2 + 0];
+                        const float r0 = stereoBuffer[idx * 2 + 1];
+                        const float l1 = (idx + 1 < numFramesRead) ? stereoBuffer[(idx + 1) * 2 + 0] : l0;
+                        const float r1 = (idx + 1 < numFramesRead) ? stereoBuffer[(idx + 1) * 2 + 1] : r0;
+                        resampled48k.push_back(l0 + frac * (l1 - l0));
+                        resampled48k.push_back(r0 + frac * (r1 - r0));
+                        resamplePos += resampleStep;
+                    }
+                    resamplePos -= static_cast<double>(numFramesRead);
+                    ringBuffer->write(resampled48k.data(), resampled48k.size());
+                }
+
+                pCaptureClient->ReleaseBuffer(numFramesRead);
+            }
+
+            if (FAILED(hrPacket)) {
+                if (hrPacket == AUDCLNT_E_DEVICE_INVALIDATED || hrPacket == AUDCLNT_E_RESOURCES_INVALIDATED || hrPacket == AUDCLNT_E_SERVICE_NOT_RUNNING) {
+                    LOG_INFO << "\n[WASAPI Watchdog] Audio endpoint invalidated (hr=0x" << std::hex << hrPacket << "). Re-initializing...\n";
+                    sessionFailed = true;
+                    break;
+                }
+            }
+
+            if (sessionFailed) {
                 break;
             }
-
-            g_capturedPacketCount.fetch_add(1, std::memory_order_relaxed);
-
-            stereoBuffer.resize(numFramesRead * 2);
-
-            if (flags & AUDCLNT_BUFFERFLAGS_SILENT) {
-                g_silentPacketCount.fetch_add(1, std::memory_order_relaxed);
-                std::fill(stereoBuffer.begin(), stereoBuffer.end(), 0.0f);
-            } else if (pData) {
-                if (isFloatFormat) {
-                    const float* floatIn = reinterpret_cast<const float*>(pData);
-                    for (UINT32 f = 0; f < numFramesRead; ++f) {
-                        float left = floatIn[f * channels + 0];
-                        float right = (channels > 1) ? floatIn[f * channels + 1] : left;
-                        stereoBuffer[f * 2 + 0] = left;
-                        stereoBuffer[f * 2 + 1] = right;
-                    }
-                } else if (bitsPerSample == 16) {
-                    const int16_t* intIn = reinterpret_cast<const int16_t*>(pData);
-                    constexpr float scale16 = 1.0f / 32768.0f;
-                    for (UINT32 f = 0; f < numFramesRead; ++f) {
-                        float left = intIn[f * channels + 0] * scale16;
-                        float right = (channels > 1) ? (intIn[f * channels + 1] * scale16) : left;
-                        stereoBuffer[f * 2 + 0] = left;
-                        stereoBuffer[f * 2 + 1] = right;
-                    }
-                } else if (bitsPerSample == 24 || bitsPerSample == 32) {
-                    const int32_t* intIn = reinterpret_cast<const int32_t*>(pData);
-                    constexpr float scale32 = 1.0f / 2147483648.0f;
-                    for (UINT32 f = 0; f < numFramesRead; ++f) {
-                        float left = intIn[f * channels + 0] * scale32;
-                        float right = (channels > 1) ? (intIn[f * channels + 1] * scale32) : left;
-                        stereoBuffer[f * 2 + 0] = left;
-                        stereoBuffer[f * 2 + 1] = right;
-                    }
-                }
-            }
-
-            // Track input peak for live monitoring
-            float maxIn = 0.0f;
-            for (float s : stereoBuffer) {
-                float absVal = std::abs(s);
-                if (absVal > maxIn) maxIn = absVal;
-            }
-            if (maxIn > 0.0001f) {
-                g_activeAudioPacketCount.fetch_add(1, std::memory_order_relaxed);
-            }
-            g_currentInPeak.store(maxIn, std::memory_order_relaxed);
-
-            if (!needsResampling) {
-                ringBuffer->write(stereoBuffer.data(), stereoBuffer.size());
-            } else {
-                resampled48k.clear();
-                while (resamplePos < static_cast<double>(numFramesRead)) {
-                    const size_t idx = static_cast<size_t>(resamplePos);
-                    const float frac = static_cast<float>(resamplePos - idx);
-                    const float l0 = stereoBuffer[idx * 2 + 0];
-                    const float r0 = stereoBuffer[idx * 2 + 1];
-                    const float l1 = (idx + 1 < numFramesRead) ? stereoBuffer[(idx + 1) * 2 + 0] : l0;
-                    const float r1 = (idx + 1 < numFramesRead) ? stereoBuffer[(idx + 1) * 2 + 1] : r0;
-                    resampled48k.push_back(l0 + frac * (l1 - l0));
-                    resampled48k.push_back(r0 + frac * (r1 - r0));
-                    resamplePos += resampleStep;
-                }
-                resamplePos -= static_cast<double>(numFramesRead);
-                ringBuffer->write(resampled48k.data(), resampled48k.size());
-            }
-
-            pCaptureClient->ReleaseBuffer(numFramesRead);
         }
+
+        cleanup();
+
+        if (sessionFailed && g_running.load(std::memory_order_relaxed)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+            continue;
+        }
+        break;
     }
 
-    CoTaskMemFree(pwfx);
-    cleanup();
     LOG_INFO << "\n[WASAPI Source] Capture stopped.\n";
 }
 
@@ -627,6 +667,7 @@ struct BridgeContext {
     std::atomic<float> currentOutPeak{0.0f};
     float maxVolume = 1.0f;
     float currentGain = 1.0f;
+    std::atomic<uint64_t> lastCallbackTick{0};
 };
 
 int asioPlaybackCallback(void* outputBuffer, void* /*inputBuffer*/, unsigned int nBufferFrames,
@@ -634,6 +675,8 @@ int asioPlaybackCallback(void* outputBuffer, void* /*inputBuffer*/, unsigned int
 {
     auto* ctx = static_cast<BridgeContext*>(userData);
     if (!ctx || !outputBuffer) return 0;
+
+    ctx->lastCallbackTick.store(GetTickCount64(), std::memory_order_relaxed);
 
     if (status & RTAUDIO_OUTPUT_UNDERFLOW) {
         ctx->underflowCount.fetch_add(1, std::memory_order_relaxed);
@@ -1109,7 +1152,15 @@ int main(int argc, char* argv[]) {
                      << std::fixed << std::setprecision(2)
                      << (static_cast<double>(currentBufferFrames) * 1000.0 / sampleRate) << " ms latency)\n\n";
 
+            bridgeContext.lastCallbackTick.store(GetTickCount64(), std::memory_order_relaxed);
+
             while (g_running.load(std::memory_order_relaxed) && asio.isStreamRunning()) {
+                const uint64_t lastTick = bridgeContext.lastCallbackTick.load(std::memory_order_relaxed);
+                const uint64_t now = GetTickCount64();
+                if (lastTick > 0 && (now - lastTick) > 1500) {
+                    LOG_INFO << "\n[ASIO Watchdog] Sound card disconnected or stopped responding (timeout >1.5s). Reconnecting...\n";
+                    break;
+                }
                 std::this_thread::sleep_for(std::chrono::milliseconds(250));
             }
 
