@@ -1158,7 +1158,61 @@ int main(int argc, char* argv[]) {
                 const uint64_t lastTick = bridgeContext.lastCallbackTick.load(std::memory_order_relaxed);
                 const uint64_t now = GetTickCount64();
                 if (lastTick > 0 && (now - lastTick) > 1500) {
-                    LOG_INFO << "\n[ASIO Watchdog] Sound card disconnected or stopped responding (timeout >1.5s). Reconnecting...\n";
+                    LOG_INFO << "\n[ASIO Watchdog] Sound card disconnected or stopped responding (timeout >1.5s). Restarting clean process...\n";
+
+                    // Release single-instance mutex before spawning the replacement process
+                    if (hSingleInstanceMutex) {
+                        CloseHandle(hSingleInstanceMutex);
+                        hSingleInstanceMutex = nullptr;
+                    }
+
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+
+                    wchar_t exePath[MAX_PATH] = {};
+                    if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) > 0) {
+                        std::wstring cmdLine = GetCommandLineW();
+                        STARTUPINFOW si{};
+                        si.cb = sizeof(si);
+                        PROCESS_INFORMATION pi{};
+
+                        DWORD flags = g_headless ? CREATE_NO_WINDOW : 0;
+                        BOOL launched = CreateProcessW(
+                            exePath,
+                            cmdLine.data(),
+                            nullptr,
+                            nullptr,
+                            FALSE,
+                            flags | CREATE_BREAKAWAY_FROM_JOB,
+                            nullptr,
+                            nullptr,
+                            &si,
+                            &pi
+                        );
+
+                        if (!launched) {
+                            launched = CreateProcessW(
+                                exePath,
+                                cmdLine.data(),
+                                nullptr,
+                                nullptr,
+                                FALSE,
+                                flags,
+                                nullptr,
+                                nullptr,
+                                &si,
+                                &pi
+                            );
+                        }
+
+                        if (launched) {
+                            CloseHandle(pi.hThread);
+                            CloseHandle(pi.hProcess);
+                            // Terminate immediately without running ~RtAudio() / ASIOExit() on a disconnected
+                            // FireWire ASIO driver DLL, which otherwise hangs or triggers 0xC0000374 heap corruption.
+                            TerminateProcess(GetCurrentProcess(), 0);
+                        }
+                    }
+
                     break;
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(250));

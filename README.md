@@ -42,7 +42,7 @@
 
 #### Шаг 1. Скачайте готовую программу
 1. Перейдите в раздел **[Релизы (Releases)](https://github.com/DanilaKRu/audiobridge/releases/latest)**.
-2. Скачайте архив с последней версией: **`audiobridge-v1.3.0-win64.zip`**.
+2. Скачайте архив с последней версией: **`audiobridge-v1.3.1-win64.zip`**.
 3. Распакуйте `audiobridge.exe` в постоянную папку на компьютере, например:  
    `C:\Program Files\TerraTec\audiobridge.exe`
 
